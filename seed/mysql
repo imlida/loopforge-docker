@@ -1,0 +1,21 @@
+#!/bin/sh
+# `mysql` for upstream's seed scripts inside the container (see
+# docker-access.sh). They name the Compose database, `-u loopforge loopforge`;
+# drop the user and the database name and let loopforge-mysql connect to the
+# one in AGENTFLOW_MYSQL_DSN. Every other option is kept, -e with its query.
+next=''
+for arg do
+    shift
+    case $next in
+        skip) next=''; continue ;;
+        keep) next=''; set -- "$@" "$arg"; continue ;;
+    esac
+    case $arg in
+        -u | --user) next=skip ;;
+        -u?* | --user=*) ;;
+        -e | --execute) set -- "$@" "$arg"; next=keep ;;
+        -*) set -- "$@" "$arg" ;;
+        *) ;; # the database name
+    esac
+done
+exec /usr/local/bin/loopforge-mysql "$@"

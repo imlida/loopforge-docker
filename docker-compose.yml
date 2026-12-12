@@ -1,0 +1,192 @@
+# One command does all of this, plus the checks around it: ./deploy.sh
+#
+# Settings and secrets live in .env next to this file; deploy.sh creates it
+# and only ever adds lines that are missing. Local changes (another port, more
+# mounts, a published MySQL port) belong in docker-compose.override.yml, which
+# compose merges in by itself and git ignores, so this file stays clean for
+# `git pull`.
+#
+# Adapted from upstream's compose.yaml (the `platform` and `mysql` services).
+# Differences: the platform service is called `loopforge`, it runs this
+# repository's image (supervisord around agentflow), there is no separate
+# artifact-migration container (loopforge-server applies those migrations
+# itself), and names are pinned instead of prefixed with the project name.
+#
+# Names: containers, volumes and the network are all named after
+# LOOPFORGE_NAME (default loopforge): containers loopforge and
+# loopforge-mysql, volumes loopforge-mysql and loopforge-data, network
+# loopforge. Another LOOPFORGE_NAME in .env makes a second, separate
+# installation; changing it on an existing one starts from empty volumes.
+services:
+  mysql:
+    image: ${LOOPFORGE_MYSQL_IMAGE:-mysql:8.4}
+    container_name: ${LOOPFORGE_NAME:-loopforge}-mysql
+    restart: unless-stopped
+    # Enough for InnoDB to flush and shut down cleanly; Docker's default
+    # (SIGKILL after 10s) can force crash recovery on the next start.
+    stop_grace_period: 60s
+    environment:
+      MYSQL_DATABASE: loopforge
+      MYSQL_USER: loopforge
+      MYSQL_PASSWORD: ${LOOPFORGE_DB_PASSWORD:?Run ./deploy.sh first, it writes .env}
+      MYSQL_ROOT_PASSWORD: ${LOOPFORGE_DB_ROOT_PASSWORD:?Run ./deploy.sh first, it writes .env}
+    # No TZ here on purpose: the platform reads and writes DATETIME values as
+    # UTC (its DSN gets loc=UTC), so MySQL's own clock (NOW(), column
+    # defaults) has to stay on UTC as well.
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    # Not published: the platform reaches MySQL over the compose network.
+    # For a client on the host use `docker exec -it loopforge loopforge-mysql`,
+    # or publish "127.0.0.1:33315:3306" in docker-compose.override.yml.
+    volumes:
+      - loopforge-mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysqladmin ping -h 127.0.0.1 -u loopforge --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      # The first start initializes the data directory, which takes a while
+      # on slow disks; failures in this window do not count.
+      start_period: 120s
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: "5"
+
+  loopforge:
+    # Prebuilt multi-arch image from Docker Hub (built by the GitHub workflow).
+    # `docker compose pull` updates it; `docker compose up -d --build` builds
+    # this checkout locally instead, under the same tag. The same image is
+    # also the default workspace sandbox (AGENTFLOW_ISOLATED_IMAGE below).
+    image: ${LOOPFORGE_IMAGE:-aigood/loopforge:latest}
+    build: .
+    container_name: ${LOOPFORGE_NAME:-loopforge}
+    # Workspace ownership includes the host name, so it has to stay the same
+    # across container recreates.
+    hostname: ${LOOPFORGE_WORKSPACE_HOSTNAME:-loopforge}
+    restart: unless-stopped
+    # On SIGTERM agentflow stops taking work and drains running agent turns
+    # for up to AGENTFLOW_DRAIN_TIMEOUT (60s here). supervisord waits 75s
+    # (stopwaitsecs), Docker waits 90s before it kills everything.
+    stop_grace_period: 90s
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "${LOOPFORGE_BIND:-0.0.0.0}:${AGENTFLOW_HTTP_PORT:-8090}:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Everything supervisord runs logs to the container's stdout. Docker's
+    # json-file driver keeps that forever unless told otherwise, so cap it.
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: "5"
+    # Same variables as upstream's compose.yaml, so an upstream .env works here
+    # too. Nothing of this is baked into the image: it doubles as the sandbox
+    # image, and image ENV would leak into every workspace container.
+    environment:
+      AGENTFLOW_HTTP_PORT: 8080
+      AGENTFLOW_MYSQL_DSN: loopforge:${LOOPFORGE_DB_PASSWORD}@tcp(mysql:3306)/loopforge
+      AGENTFLOW_SESSION_SECRET: ${AGENTFLOW_SESSION_SECRET:?Run ./deploy.sh first, it writes .env}
+      AGENTFLOW_PROJECT_CREDENTIAL_KEY: ${AGENTFLOW_PROJECT_CREDENTIAL_KEY:-}
+      AGENTFLOW_AUTH_REQUIRED: "true"
+      AGENTFLOW_ALLOW_SIGNUP: ${AGENTFLOW_ALLOW_SIGNUP:-true}
+      AGENTFLOW_SECURE_COOKIES: ${AGENTFLOW_SECURE_COOKIES:-false}
+      AGENTFLOW_GITHUB_CLIENT_ID: ${AGENTFLOW_GITHUB_CLIENT_ID:-}
+      AGENTFLOW_GONGFENG_HOST: ${AGENTFLOW_GONGFENG_HOST:-}
+      AGENTFLOW_TAPD_HOST: ${AGENTFLOW_TAPD_HOST:-}
+      AGENTFLOW_MCP_TOKEN: ${AGENTFLOW_MCP_TOKEN:-}
+      AGENTFLOW_GIT_SSH_KNOWN_HOSTS: ${AGENTFLOW_GIT_SSH_KNOWN_HOSTS:-}
+      # Chat Bots: keys sealing Bot secrets (deploy.sh adds one), the address
+      # users open from chat links, the maintenance switch and the retention
+      # of chat text and records in days (0 keeps forever).
+      AGENTFLOW_CREDENTIAL_KEYS: ${AGENTFLOW_CREDENTIAL_KEYS:-}
+      AGENTFLOW_PUBLIC_URL: ${AGENTFLOW_PUBLIC_URL:-${LOOPFORGE_PUBLIC_URL:-}}
+      AGENTFLOW_BOT_WORKERS_ENABLED: ${AGENTFLOW_BOT_WORKERS_ENABLED:-true}
+      AGENTFLOW_BOT_BODY_RETENTION_DAYS: ${AGENTFLOW_BOT_BODY_RETENTION_DAYS:-90}
+      AGENTFLOW_BOT_RECORD_RETENTION_DAYS: ${AGENTFLOW_BOT_RECORD_RETENTION_DAYS:-180}
+      AGENTFLOW_ASSISTANT_SESSION_DIR: /data/assistant
+      AGENTFLOW_CONVERSATION_DIR: ${LOOPFORGE_DATA_DIR}/conversations
+      # Workspace containers join this compose network and reach the platform
+      # (MCP endpoint, conversation relay) by its service name.
+      AGENTFLOW_CONVERSATION_RELAY_HOST: ${AGENTFLOW_CONVERSATION_RELAY_HOST:-loopforge}
+      AGENTFLOW_CONVERSATION_DOCKER_NETWORK: ${AGENTFLOW_CONVERSATION_DOCKER_NETWORK:-${LOOPFORGE_NAME:-loopforge}}
+      AGENTFLOW_CLARIFY_SESSION_DIR: /data/clarify
+      AGENTFLOW_BASELINE_ALIGN_EXECUTOR: ${AGENTFLOW_BASELINE_ALIGN_EXECUTOR:-}
+      AGENTFLOW_SKIP_CODEBUDDY_INSTALL: ${AGENTFLOW_SKIP_CODEBUDDY_INSTALL:-}
+      AGENTFLOW_ASSISTANT_MODEL: ${AGENTFLOW_ASSISTANT_MODEL:-}
+      AGENTFLOW_ASSISTANT_MODELS: ${AGENTFLOW_ASSISTANT_MODELS:-}
+      AGENTFLOW_APPROVAL_EGRESS_ALLOW_CIDRS: ${AGENTFLOW_APPROVAL_EGRESS_ALLOW_CIDRS:-}
+      AGENTFLOW_EVOLUTION_AUTO_ENABLED: ${AGENTFLOW_EVOLUTION_AUTO_ENABLED:-false}
+      AGENTFLOW_PREVIEW_PUBLIC_URL: ${AGENTFLOW_PREVIEW_PUBLIC_URL:-}
+      AGENTFLOW_PLATFORM_MCP_URL: ${AGENTFLOW_PLATFORM_MCP_URL:-http://loopforge:8080}
+      AGENTFLOW_DOCKER_NETWORK: ${LOOPFORGE_NAME:-loopforge}
+      AGENTFLOW_DOCKER_SANDBOX_CPU_MILLICORES: ${AGENTFLOW_DOCKER_SANDBOX_CPU_MILLICORES:-}
+      AGENTFLOW_DOCKER_SANDBOX_MEMORY_MIB: ${AGENTFLOW_DOCKER_SANDBOX_MEMORY_MIB:-}
+      AGENTFLOW_DOCKER_SANDBOX_STORAGE_MIB: ${AGENTFLOW_DOCKER_SANDBOX_STORAGE_MIB:-}
+      AGENTFLOW_DOCKER_SANDBOX_PIDS: ${AGENTFLOW_DOCKER_SANDBOX_PIDS:-}
+      # Default sandbox image: this image again, run with its entrypoint
+      # replaced by the platform. Keep it equal to `image:` above.
+      AGENTFLOW_ISOLATED_IMAGE: ${LOOPFORGE_IMAGE:-aigood/loopforge:latest}
+      LOOPFORGE_OFFLINE: ${LOOPFORGE_OFFLINE:-0}
+      # Shows platform admins a link when Tencent/LoopForge publishes a newer
+      # release. This image follows upstream releases, usually within days.
+      LOOPFORGE_RELEASE_CHECK: ${LOOPFORGE_RELEASE_CHECK:-1}
+      AGENTFLOW_BROWSER: ${AGENTFLOW_BROWSER:-}
+      AGENTFLOW_BROWSER_IMAGE: ${AGENTFLOW_BROWSER_IMAGE:-}
+      AGENTFLOW_WORKSPACE_IDLE_TIMEOUT: ${AGENTFLOW_WORKSPACE_IDLE_TIMEOUT:-1h}
+      HOME: ${LOOPFORGE_DATA_DIR:?Run ./deploy.sh first, it writes .env}/home
+      AGENTFLOW_RUNNER_BINARY: /app/bin/agentflow-runner-{os}-{arch}
+      AGENTFLOW_GATE_MCP_BINARY: /app/bin/agentflow-gate-mcp-{os}-{arch}
+      # Claude Code is not bundled; it is installed from npm here on first use.
+      AGENTFLOW_RUNTIME_CLI_DIR: ${LOOPFORGE_DATA_DIR}/cli
+      # --- Not in upstream's compose.yaml ---
+      # loopforge-server starts agentflow with -workspaces $LOOPFORGE_DATA_DIR/workspaces.
+      LOOPFORGE_DATA_DIR: ${LOOPFORGE_DATA_DIR}
+      # How long a stop waits for running agent turns (agentflow's default is
+      # 120m). Raise it together with stopwaitsecs and stop_grace_period.
+      AGENTFLOW_DRAIN_TIMEOUT: ${AGENTFLOW_DRAIN_TIMEOUT:-60s}
+      # 0 skips upstream's demo/template seed (install-schema-extensions.sh).
+      LOOPFORGE_SEED: ${LOOPFORGE_SEED:-1}
+      # Time zone for logs and `date`. The platform itself evaluates cron
+      # schedules in Asia/Shanghai whatever this says. deploy.sh writes the
+      # host's zone into .env.
+      TZ: ${TZ:-UTC}
+    volumes:
+      # Platform state that sandboxes never see: assistant and clarify
+      # sessions, the seed marker.
+      - loopforge-data:/data
+      # Docker sandboxes bind workspace paths on the host, so the data
+      # directory keeps the same absolute path inside the container.
+      - ${LOOPFORGE_DATA_DIR}:${LOOPFORGE_DATA_DIR}
+      # Workspace sandboxes are sibling containers on the host's Docker.
+      # deploy.sh points this at the socket of the current docker context
+      # (rootless Docker, Colima and friends do not use /var/run/docker.sock).
+      - ${LOOPFORGE_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+    # Ready = the platform answers and reaches MySQL. Every request shows up
+    # in the platform's log, hence the relaxed interval (deploy.sh asks the
+    # platform directly instead of waiting for this).
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "--max-time", "4", "http://127.0.0.1:8080/api/health?ready=1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # Covers waiting for MySQL, migrations and the first schema setup.
+      start_period: 300s
+
+networks:
+  # Pinned name: AGENTFLOW_DOCKER_NETWORK has to name it, and sandboxes join
+  # it. `docker compose down` cannot remove it while sandboxes are attached.
+  default:
+    name: ${LOOPFORGE_NAME:-loopforge}
+
+volumes:
+  # `name:` pins the real volume name. Without it compose prefixes volumes with
+  # the project name (loopforge-docker_loopforge-mysql) and would start from
+  # empty volumes when the checkout directory is renamed.
+  loopforge-mysql:
+    name: ${LOOPFORGE_NAME:-loopforge}-mysql
+  loopforge-data:
+    name: ${LOOPFORGE_NAME:-loopforge}-data

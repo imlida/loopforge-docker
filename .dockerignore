@@ -1,0 +1,14 @@
+# Allowlist: nothing is sent to the builder unless it is named here. The image
+# needs these files; everything else in this directory -- .env with its
+# secrets, the data directory, .git, docs, the deploy and test scripts -- has
+# no business in the build context. LoopForge's own source comes from GitHub
+# (the `source` stage). A new COPY in the Dockerfile needs a line here, or the
+# build stops with "not found".
+*
+!loopforge-mysql.sh
+!loopforge-seed.sh
+!loopforge-server.sh
+!loopforge-start.sh
+!seed/docker-access.sh
+!seed/mysql
+!supervisord.conf

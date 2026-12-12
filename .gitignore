@@ -1,0 +1,5 @@
+# This installation's settings and secrets (deploy.sh writes them).
+.env
+# Local compose changes (see the comment at the top of docker-compose.yml).
+docker-compose.override.yml
+.DS_Store

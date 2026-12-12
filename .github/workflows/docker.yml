@@ -1,0 +1,189 @@
+# Build the LoopForge image for amd64 and arm64, test it, and push it to Docker Hub.
+#
+# Each platform builds natively on its own runner (no QEMU). The image is then
+# deployed on that runner the way a user would (deploy.sh, docker-compose.yml)
+# and has to pass smoke-test.sh --full and upstream's API tests (e2e-test.sh:
+# LOOP runs in Docker sandboxes of this image) before anything is pushed.
+# After that it is pushed by digest, and a final job stitches the digests into
+# one multi-arch tag set:
+#   aigood/loopforge:latest              on every push to main
+#   aigood/loopforge:<LoopForge version> from ARG LOOPFORGE_VERSION in the Dockerfile
+#   aigood/loopforge:sha-<short>         the exact commit
+#
+# Pull requests run the build and the tests and push nothing.
+#
+# Repository secrets: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN (read & write token).
+name: Docker image
+
+on:
+  push:
+    branches: [main]
+    # Neither part of the image nor of its test.
+    paths-ignore:
+      - "README.md"
+      - ".gitignore"
+      - ".claude/**"
+  pull_request:
+    paths-ignore:
+      - "README.md"
+      - ".gitignore"
+      - ".claude/**"
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: aigood/loopforge
+
+jobs:
+  build:
+    strategy:
+      # Let the other platform finish: when one fails, its result still says
+      # whether the problem is in the image or in that architecture.
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Platform slug
+        run: echo "SLUG=${PLATFORM//\//-}" >> "$GITHUB_ENV"
+        env:
+          PLATFORM: ${{ matrix.platform }}
+
+      # The image is about 4.5 GB unpacked, and the job holds it three times
+      # over (build cache, the loaded image, the pushed export) next to MySQL,
+      # the browser image and the builder images. The runner's preinstalled
+      # SDKs that nothing here uses make room for that.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h /
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Into the runner's Docker, under the name docker-compose.yml uses.
+      # Pull requests read the cache of main and do not write their own: a
+      # pull request's cache is invisible to main and only eats into the quota.
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: ${{ env.IMAGE }}:latest
+          cache-from: type=gha,scope=${{ env.SLUG }}
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,scope={0},mode=max', env.SLUG) || '' }}
+
+      # --no-pull: test the image just built, not the one on Docker Hub. MySQL
+      # comes from Docker Hub as it does for users. The browser image is
+      # fetched, which checks that the release this image pins publishes one.
+      - name: Deploy
+        run: |
+          docker image ls "$IMAGE"
+          docker pull mysql:8.4
+          ./deploy.sh --no-pull
+
+      - name: Smoke test
+        run: ./smoke-test.sh --full
+
+      - name: End-to-end test (upstream's API tests)
+        run: LOOPFORGE_E2E_DOCKER=1 ./e2e-test.sh api/00-smoke.test.mjs api/10-catalog.test.mjs api/30-runs.test.mjs api/56-sandbox-preview.test.mjs
+
+      - name: Container log
+        if: always()
+        run: |
+          docker logs --tail 300 loopforge 2>&1 || true
+          docker logs --tail 50 loopforge-mysql 2>&1 || true
+
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # The same build again, now exported to the registry: every layer comes
+      # from the builder's cache, so this pushes exactly what was tested.
+      - name: Push by digest
+        id: push
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ env.SLUG }}
+
+      - name: Export digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: digest-${{ env.SLUG }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: LoopForge version from the Dockerfile
+        run: |
+          version=$(sed -n 's/^ARG LOOPFORGE_VERSION=//p' Dockerfile)
+          test -n "$version"
+          echo "LOOPFORGE_VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ env.LOOPFORGE_VERSION }},enable={{is_default_branch}}
+            type=sha
+
+      - name: Create multi-arch manifest
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "$IMAGE@sha256:%s " *)
+
+      - name: Inspect
+        run: docker buildx imagetools inspect "$IMAGE:sha-${GITHUB_SHA::7}"
